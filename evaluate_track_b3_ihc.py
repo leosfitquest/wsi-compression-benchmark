@@ -27,6 +27,7 @@ import pandas as pd
 import torch
 
 from bdrate_summary import bd_psnr, bd_rate, bd_rate_pchip
+from plot_rd_curves_curated import compute_visible_ylim
 from benchmark_compressai import (
     QUALITY_RANGES,
     load_model,
@@ -141,6 +142,7 @@ def _aggregate_and_save_b3(
     summary_csv: Path,
     bdrate_csv: Path,
     plot_path: Path,
+    max_plot_bpp: float | None = 2.0,
 ) -> None:
     df = df.copy()
     df["chroma_mode"] = df["codec_or_model"].map(lambda x: CHROMA_MODES.get(str(x), "Other"))
@@ -265,7 +267,7 @@ def _aggregate_and_save_b3(
     print(f"Saved to: {bdrate_csv.resolve()}")
 
     n_tiles = int(df["tile_id"].nunique())
-    _plot_track_b3(sum_df, n_tiles, plot_path)
+    _plot_track_b3(sum_df, n_tiles, plot_path, max_plot_bpp=max_plot_bpp)
 
 
 def run_track_b3(
@@ -279,12 +281,13 @@ def run_track_b3(
     limit: int | None = None,
     recompute_from_csv: bool = False,
     device_str: str = "auto",
+    max_plot_bpp: float | None = 2.0,
 ) -> None:
     if recompute_from_csv:
         if not out_csv.exists():
             raise FileNotFoundError(f"Raw-CSV nicht gefunden: {out_csv}")
         df = pd.read_csv(out_csv)
-        _aggregate_and_save_b3(df, summary_csv, bdrate_csv, plot_path)
+        _aggregate_and_save_b3(df, summary_csv, bdrate_csv, plot_path, max_plot_bpp=max_plot_bpp)
         return
 
     npy_path = data_dir / "ihc_tiles_u8.npy"
@@ -411,10 +414,10 @@ def run_track_b3(
         writer.writerows(asdict(r) for r in rows)
 
     df = pd.DataFrame([asdict(r) for r in rows])
-    _aggregate_and_save_b3(df, summary_csv, bdrate_csv, plot_path)
+    _aggregate_and_save_b3(df, summary_csv, bdrate_csv, plot_path, max_plot_bpp=max_plot_bpp)
 
 
-def _plot_track_b3(sum_df: pd.DataFrame, n_tiles: int, plot_path: Path) -> None:
+def _plot_track_b3(sum_df: pd.DataFrame, n_tiles: int, plot_path: Path, max_plot_bpp: float | None = 2.0) -> None:
     styles = {
         "AVIF":                 {"color": "#9467bd", "marker": "D", "label": "AVIF (libavif, 4:4:4)", "linestyle": "-"},
         "JPEG XL":              {"color": "#2ca02c", "marker": "^", "label": "JPEG XL (XYB space)", "linestyle": "-"},
@@ -430,18 +433,24 @@ def _plot_track_b3(sum_df: pd.DataFrame, n_tiles: int, plot_path: Path) -> None:
         "cheng2020-attn":       {"color": "#d62728", "marker": "v", "label": "Cheng2020-Attention", "linestyle": "--"},
     }
 
-    max_bpp = float(sum_df["Mean bpp"].max())
+    max_data_bpp = float(sum_df["Mean bpp"].max())
+    x_right = float(min(max_data_bpp * 1.07, max_plot_bpp)) if (max_plot_bpp is not None and max_plot_bpp > 0.0) else float(max_data_bpp * 1.07)
     legend_cols = 2 if sum_df["Codec / Model"].nunique() > 8 else 1
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(19.5, 6.0), dpi=300)
+    curves_map: dict[str, pd.DataFrame] = {}
     for name, grp in sum_df.groupby("Codec / Model"):
         grp = grp.sort_values("Mean bpp")
+        curves_map[str(name)] = grp
         st = styles.get(str(name), {"color": "black", "marker": ".", "label": str(name), "linestyle": "-"})
         ax1.plot(grp["Mean bpp"], grp["Chroma-PSNR [dB]"], **st, linewidth=1.8, markersize=5.5)
         ax2.plot(grp["Mean bpp"], grp["DAB-Stain-PSNR [dB]"], **st, linewidth=1.8, markersize=5.5)
         ax3.plot(grp["Mean bpp"], grp["CIE Delta-E"], **st, linewidth=1.8, markersize=5.5)
 
-    for ax in (ax1, ax2, ax3):
-        ax.set_xlim(left=0.0, right=max_bpp * 1.07)
+    for ax, col, y_min_c in ((ax1, "Chroma-PSNR [dB]", None), (ax2, "DAB-Stain-PSNR [dB]", None), (ax3, "CIE Delta-E", 0.0)):
+        ax.set_xlim(left=0.0, right=x_right)
+        ylim = compute_visible_ylim(curves_map, "Mean bpp", col, x_right, y_min_clamp=y_min_c)
+        if ylim is not None:
+            ax.set_ylim(ylim)
         ax.grid(True, linestyle=":", alpha=0.6)
         ax.set_xlabel("Bitrate [bpp]", fontsize=11)
 
@@ -477,15 +486,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--all-tiles", action="store_true", help="Run all 2,000 tiles instead of the 40-tile fast subset")
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    p.add_argument("--max-plot-bpp", type=float, default=2.0, help="Upper X-axis bpp cap for plots (0 = unlimited)")
     p.add_argument("--recompute-from-csv", action="store_true", help="Re-aggregate summary, Akima BD-Rate & plot from existing raw CSV")
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    cap = args.max_plot_bpp if args.max_plot_bpp > 0 else None
     run_track_b3(
         args.data_dir, args.manifest, args.out, args.summary, args.bdrate, args.plot,
         fast_only=not args.all_tiles, limit=args.limit,
         recompute_from_csv=args.recompute_from_csv,
         device_str=args.device,
+        max_plot_bpp=cap,
     )
