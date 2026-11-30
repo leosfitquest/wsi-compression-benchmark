@@ -83,7 +83,7 @@ CHROMA_MODES = {
     "AVIF": "4:4:4 (AV1 Intra)",
     "HM All-Intra": "4:4:4 (HEVC Intra)",
     "VTM All-Intra": "4:4:4 (VVC Intra)",
-    "JPEG AI VM (BOP)": "Neural YUV 4:4:4 (BOP)",
+    "JPEG AI VM (BOP)": "Neural YUV 4:2:0 + eICCI (BOP)",
     "MLIC++": "Neural RGB Latent",
     "bmshj2018-hyperprior": "Neural RGB Latent",
     "cheng2020-attn": "Neural RGB Attention",
