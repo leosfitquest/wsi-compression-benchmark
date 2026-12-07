@@ -47,8 +47,12 @@ def _ensure_timm_shim() -> None:
 
 def _ensure_compressai_compat() -> None:
     import compressai.models as cai_models
+    import compressai.ops as cai_ops
     from compressai.entropy_models import EntropyBottleneck
     from compressai.models import CompressionModel
+
+    if not hasattr(cai_ops, "ste_round"):
+        cai_ops.ste_round = lambda x: torch.round(x) - x.detach() + x
 
     params = list(inspect.signature(CompressionModel.__init__).parameters.keys())
     if len(params) <= 1:
