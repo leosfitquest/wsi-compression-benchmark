@@ -73,6 +73,9 @@ from run_mlicpp_batch import (
 TILE_SIZE = 512
 TILE_PIXELS = TILE_SIZE * TILE_SIZE  # 262,144
 ORGANS = ("Breast", "Colon", "Kidney", "Prostate")
+PRESENT_GT_CLASSES = (1, 2, 3, 5, 6)  # Classes 4 (Pen) & 7 (BG) have 0 GT px across Zenodo MPP15.tar
+PRESENT_GT_ARTIFACTS = (2, 3, 5, 6)
+MIN_REF_SUPPORT_FRAC = 0.0005  # >= 0.05% pixel support required for vs-Ref macro-mIoU inclusion
 DEFAULT_PROTO_TARGETS = (0.12, 0.25, 0.35, 0.50, 1.00)
 DEFAULT_PROTO_VTM_QPS = (42, 37, 32, 27, 22)
 DEFAULT_PROTO_NEURAL_QS = (1, 2, 3, 4, 6)
@@ -103,6 +106,7 @@ class GrandQCProtoRow:
     ref_clean_px: int
     ref_clean_fp_oof_px: int
     ref_clean_fp_any_art_px: int
+    ref_clean_bg_dropout_px: int
     ref_clean_oof_prob_sum: float
     cm_gt_49: str
     cm_ref_49: str
@@ -130,12 +134,22 @@ def unpack_cm49(s: str) -> np.ndarray:
     return np.fromiter((int(v) for v in s.split(":")), dtype=np.int64, count=49).reshape(7, 7)
 
 
-def metrics_from_cm7(cm: np.ndarray) -> dict[str, Any]:
-    """Extracts per-class IoU, Dice, Recall (for classes 1..7) and macro averages."""
+def metrics_from_cm7(cm: np.ndarray, min_support_frac: float = 0.0) -> dict[str, Any]:
+    """Extracts per-class IoU, Dice, Recall (classes 1..7), macro averages, and Binary QC Dice.
+
+    - `min_support_frac`: excludes ultra-rare noise classes (e.g. `< 0.05%` stray predictions in
+      `vs. Ref`) from receiving full macro-average weight.
+    - `binary_qc_dice`: 2-class macro Dice of Keep (`Normal Tissue [1]`) vs. Reject (`Any Artifact [2..6]`)
+      on non-background predictions (`pr != 7`), eliminating coarse QuPath fat-vacuole `GT=1 -> PR=7`
+      penalties and inter-artifact (`C3 <-> C5/C6`) sub-typing ambiguity.
+    """
     ious: dict[int, float] = {}
     dices: dict[int, float] = {}
     recalls: dict[int, float] = {}
     supports: dict[int, int] = {}
+
+    tot = int(cm.sum())
+    min_sup = max(1, int(np.ceil(min_support_frac * tot))) if (min_support_frac > 0.0 and tot > 0) else 1
 
     for cls_id in range(1, 8):
         k = cls_id - 1
@@ -149,20 +163,35 @@ def metrics_from_cm7(cm: np.ndarray) -> dict[str, Any]:
         dices[cls_id] = float(2 * tp / (2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else float("nan")
         recalls[cls_id] = float(tp / sup) if sup > 0 else float("nan")
 
-    valid_all = [ious[c] for c in range(1, 8) if supports[c] > 0 and not np.isnan(ious[c])]
-    valid_dice_all = [dices[c] for c in range(1, 8) if supports[c] > 0 and not np.isnan(dices[c])]
-    valid_art = [ious[c] for c in range(2, 7) if supports[c] > 0 and not np.isnan(ious[c])]
-    valid_art_dice = [dices[c] for c in range(2, 7) if supports[c] > 0 and not np.isnan(dices[c])]
+    valid_all = [ious[c] for c in range(1, 8) if supports[c] >= min_sup and not np.isnan(ious[c])]
+    valid_dice_all = [dices[c] for c in range(1, 8) if supports[c] >= min_sup and not np.isnan(dices[c])]
+    valid_art = [ious[c] for c in range(2, 7) if supports[c] >= min_sup and not np.isnan(ious[c])]
+    valid_art_dice = [dices[c] for c in range(2, 7) if supports[c] >= min_sup and not np.isnan(dices[c])]
 
-    tot = int(cm.sum())
+    # Binary Keep (Class 1) vs. Reject (Classes 2..6) on non-background predictions (cols 0..5)
+    tp_keep = int(cm[0, 0])
+    fn_keep = int(cm[0, 1:6].sum())  # Clean tissue falsely rejected as artifact 2..6
+    fp_keep = int(cm[1:6, 0].sum())  # True artifact 2..6 missed as normal tissue 1
+    tp_art = int(cm[1:6, 1:6].sum())
+    d_keep = float(2 * tp_keep / (2 * tp_keep + fp_keep + fn_keep)) if (2 * tp_keep + fp_keep + fn_keep) > 0 else float("nan")
+    d_art = float(2 * tp_art / (2 * tp_art + fn_keep + fp_keep)) if (2 * tp_art + fn_keep + fp_keep) > 0 else float("nan")
+    bin_parts = [d for d in (d_keep, d_art) if not np.isnan(d)]
+    binary_qc_dice = float(np.mean(bin_parts)) if bin_parts else 0.0
+
+    non_bg_tot = int(cm[:6, :6].sum())
+    non_bg_acc = float((tp_keep + tp_art) / non_bg_tot) if non_bg_tot > 0 else float("nan")
     acc = float(np.trace(cm) / tot) if tot > 0 else float("nan")
 
     return {
         "pixel_acc": acc,
-        "miou_7cls": float(np.mean(valid_all)) if valid_all else 0.0,
-        "mdice_7cls": float(np.mean(valid_dice_all)) if valid_dice_all else 0.0,
-        "miou_5art": float(np.mean(valid_art)) if valid_art else 0.0,
-        "mdice_5art": float(np.mean(valid_art_dice)) if valid_art_dice else 0.0,
+        "non_bg_binary_acc": non_bg_acc,
+        "binary_qc_dice": binary_qc_dice,
+        "miou_all": float(np.mean(valid_all)) if valid_all else 0.0,
+        "mdice_all": float(np.mean(valid_dice_all)) if valid_dice_all else 0.0,
+        "miou_art": float(np.mean(valid_art)) if valid_art else 0.0,
+        "mdice_art": float(np.mean(valid_art_dice)) if valid_art_dice else 0.0,
+        "n_valid_all": len(valid_all),
+        "n_valid_art": len(valid_art),
         "ious": ious,
         "dices": dices,
         "recalls": recalls,
@@ -243,9 +272,9 @@ def prepare_or_load_grandqc_subset(
 ) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
     """Loads cached stratified `MPP15` `512x512` subset or builds it once from Zenodo `MPP15.tar`."""
     data_dir.mkdir(parents=True, exist_ok=True)
-    imgs_p = data_dir / "grandqc_mpp15_imgs_u8.npy"
-    masks_p = data_dir / "grandqc_mpp15_masks_u8.npy"
-    mf_p = data_dir / "manifest_grandqc_proto.csv"
+    imgs_p = data_dir / "grandqc_mpp15_v2_imgs_u8.npy"
+    masks_p = data_dir / "grandqc_mpp15_v2_masks_u8.npy"
+    mf_p = data_dir / "manifest_grandqc_proto_v2.csv"
     expected_n = tiles_per_organ * len(ORGANS)
 
     if imgs_p.exists() and masks_p.exists() and mf_p.exists():
@@ -253,7 +282,7 @@ def prepare_or_load_grandqc_subset(
         imgs = np.load(imgs_p)
         masks = np.load(masks_p)
         if len(mf) == expected_n and imgs.shape == (expected_n, TILE_SIZE, TILE_SIZE, 3):
-            print(f"[Dataset] Loaded cached GrandQC MPP15 subset from {data_dir} (n={len(mf)} tiles).", flush=True)
+            print(f"[Dataset] Loaded cached GrandQC MPP15 v2 subset from {data_dir} (n={len(mf)} tiles).", flush=True)
             _print_subset_overview(mf, masks)
             return imgs, masks, mf
 
@@ -336,11 +365,54 @@ def prepare_or_load_grandqc_subset(
                 }
             )
 
+        def _measure_stained_frac(cand: dict[str, Any]) -> float:
+            if "stained_frac" not in cand:
+                raw_j = tf.extractfile(jpg_members[cand["pair_key"]])
+                assert raw_j is not None
+                arr_j = np.array(Image.open(io.BytesIO(raw_j.read())).convert("RGB"), dtype=np.uint8)
+                cand["stained_frac"] = float(np.mean(arr_j.min(axis=-1) < 230))
+            return float(cand["stained_frac"])
+
+        def _pick_s1_parenchyma(
+            pool_in: list[dict[str, Any]],
+            quota: int,
+            used_keys: set[str],
+            min_stained_frac: float,
+            rng_local: np.random.Generator,
+        ) -> list[dict[str, Any]]:
+            avail = [c for c in pool_in if c["pair_key"] not in used_keys]
+            if not avail or quota <= 0:
+                return []
+            perm = rng_local.permutation(len(avail))
+            avail = [avail[int(i)] for i in perm]
+            avail.sort(key=lambda c: (c["c1"], c["valid_px"]), reverse=True)
+
+            picked: list[dict[str, Any]] = []
+            seen_slides: set[str] = set()
+            deferred_same_slide: list[dict[str, Any]] = []
+            for c in avail:
+                if len(picked) >= quota:
+                    break
+                if c["slide_id"] in seen_slides:
+                    deferred_same_slide.append(c)
+                    continue
+                if _measure_stained_frac(c) >= min_stained_frac:
+                    picked.append(c)
+                    seen_slides.add(c["slide_id"])
+                    used_keys.add(c["pair_key"])
+            if len(picked) < quota:
+                for c in deferred_same_slide:
+                    if len(picked) >= quota:
+                        break
+                    if c["pair_key"] not in used_keys and _measure_stained_frac(c) >= min_stained_frac:
+                        picked.append(c)
+                        used_keys.add(c["pair_key"])
+            return picked
+
         rng = np.random.default_rng(seed)
         q_s1 = tiles_per_organ // 4
         q_s2 = tiles_per_organ // 4
         q_s3 = tiles_per_organ // 4
-        q_s4 = tiles_per_organ - (q_s1 + q_s2 + q_s3)
 
         selected_meta: list[dict[str, Any]] = []
         for org in ORGANS:
@@ -348,14 +420,18 @@ def prepare_or_load_grandqc_subset(
             used: set[str] = set()
             org_picks: list[tuple[str, dict[str, Any]]] = []
 
-            # S1: Pure Clean Normal Tissue (0 artifact pixels, >=70% normal tissue, >=80% annotated)
+            # S1: Pure Clean Normal Tissue with >=70% stained parenchyma (img.min(axis=-1) < 230),
+            # filtering out empty white adipose vacuoles / slide glass inside coarse QuPath polygons.
             s1_strict = [
                 c for c in cands if c["art_px"] == 0 and c["c1"] >= int(0.70 * TILE_PIXELS) and c["valid_px"] >= int(0.80 * TILE_PIXELS)
             ]
-            p1 = _pick_slide_diverse(s1_strict, q_s1, used, lambda c: (c["c1"], c["valid_px"]), rng)
+            p1 = _pick_s1_parenchyma(s1_strict, q_s1, used, min_stained_frac=0.70, rng_local=rng)
             if len(p1) < q_s1:
                 s1_relax = [c for c in cands if c["art_px"] == 0 and c["c1"] >= int(0.40 * TILE_PIXELS)]
-                p1.extend(_pick_slide_diverse(s1_relax, q_s1 - len(p1), used, lambda c: (c["c1"], c["valid_px"]), rng))
+                p1.extend(_pick_s1_parenchyma(s1_relax, q_s1 - len(p1), used, min_stained_frac=0.70, rng_local=rng))
+            if len(p1) < q_s1:
+                s1_fallback = [c for c in cands if c["art_px"] == 0 and c["c1"] >= int(0.40 * TILE_PIXELS)]
+                p1.extend(_pick_s1_parenchyma(s1_fallback, q_s1 - len(p1), used, min_stained_frac=0.50, rng_local=rng))
             org_picks.extend(("S1_Clean_Normal", c) for c in p1)
 
             # S2: Out-of-Focus / Blur (Class 6)
@@ -374,12 +450,14 @@ def prepare_or_load_grandqc_subset(
                 p3.extend(_pick_slide_diverse(s3_relax, q_s3 - len(p3), used, lambda c: (c["c2"], c["valid_px"]), rng))
             org_picks.extend(("S3_Tissue_Fold", c) for c in p3)
 
-            # S4: Other Artifacts balanced across Darkspot (c3), Pen (c4), Edge/Bubble (c5)
+            # S4: 3 + 3 split across Darkspot/Foreign (Class 3) & Edge/Air Bubble (Class 5)
+            # (Class 4 Pen Marking has 0 annotated pixels in Zenodo MPP15.tar)
             rem_s4 = tiles_per_organ - len(org_picks)
-            sub_q = max(1, rem_s4 // 3)
+            q_c3 = rem_s4 // 2
+            q_c5 = rem_s4 - q_c3
             p4: list[dict[str, Any]] = []
-            for ck in ("c3", "c4", "c5"):
-                need = min(sub_q, rem_s4 - len(p4))
+            for ck, sub_need in (("c3", q_c3), ("c5", q_c5)):
+                need = min(sub_need, rem_s4 - len(p4))
                 if need <= 0:
                     break
                 sub_pool = [c for c in cands if c[ck] >= 1024]
@@ -388,6 +466,9 @@ def prepare_or_load_grandqc_subset(
                     sub_relax = [c for c in cands if c[ck] >= 128]
                     got.extend(_pick_slide_diverse(sub_relax, need - len(got), used, lambda c, k=ck: (c[k], c["valid_px"]), rng))
                 p4.extend(got)
+            if len(p4) < rem_s4:
+                c35_pool = [c for c in cands if (c["c3"] + c["c5"]) >= 512]
+                p4.extend(_pick_slide_diverse(c35_pool, rem_s4 - len(p4), used, lambda c: (c["c3"] + c["c5"], c["valid_px"]), rng))
             if len(p4) < rem_s4:
                 any_art = [c for c in cands if c["art_px"] >= 1024]
                 p4.extend(_pick_slide_diverse(any_art, rem_s4 - len(p4), used, lambda c: (c["art_px"], c["valid_px"]), rng))
@@ -414,6 +495,7 @@ def prepare_or_load_grandqc_subset(
             mk = np.array(Image.open(io.BytesIO(raw_png.read())), dtype=np.uint8)
             if im.shape != (TILE_SIZE, TILE_SIZE, 3):
                 im = np.array(Image.fromarray(im).resize((TILE_SIZE, TILE_SIZE), Image.Resampling.LANCZOS), dtype=np.uint8)
+            stained_frac = float(np.mean(im.min(axis=-1) < 230))
             tile_id = f"{rec['organ']}_{idx:03d}_{rec['slide_id'][:16]}"
             imgs_list.append(im)
             masks_list.append(mk)
@@ -424,6 +506,7 @@ def prepare_or_load_grandqc_subset(
                     "organ": rec["organ"],
                     "slide_id": rec["slide_id"],
                     "stratum": rec["stratum"],
+                    "stained_frac": round(stained_frac, 4),
                     "valid_px": rec["valid_px"],
                     "c1_normal_px": rec["c1"],
                     "c2_fold_px": rec["c2"],
@@ -453,19 +536,26 @@ def prepare_or_load_grandqc_subset(
 
 
 def _print_subset_overview(mf_df: pd.DataFrame, masks_arr: np.ndarray) -> None:
-    print("\n=== GrandQC MPP15 Stratified Subset Overview (512x512 @ 1.5 um/px) ===")
+    print("\n=== GrandQC MPP15 v2 Stratified Subset Overview (512x512 @ 1.5 um/px) ===")
     piv = mf_df.pivot_table(index="organ", columns="stratum", values="tile_id", aggfunc="count", fill_value=0)
     piv["Total_Tiles"] = piv.sum(axis=1)
     piv["Unique_WSIs"] = [int(mf_df[mf_df["organ"] == o]["slide_id"].nunique()) for o in piv.index]
+    if "stained_frac" in mf_df.columns:
+        s1_st = []
+        for o in piv.index:
+            sub = mf_df[(mf_df["organ"] == o) & (mf_df["stratum"] == "S1_Clean_Normal")]
+            s1_st.append(round(100.0 * float(sub["stained_frac"].mean()), 1) if not sub.empty else float("nan"))
+        piv["S1_Stained_%"] = s1_st
     print(piv.to_string())
 
     cnts = np.bincount(masks_arr.ravel(), minlength=8)[:8]
     tot_valid = max(1, int(cnts[1:].sum()))
     print(f"\nTotal Unique WSIs: {int(mf_df['slide_id'].nunique())} | Total Pixels: {masks_arr.size:,} (Annotated GT > 0: {tot_valid:,} = {100.0*tot_valid/masks_arr.size:.1f}%)")
-    for cid, cname in GRANDQC_CLASSES.items():
+    for cid in PRESENT_GT_CLASSES:
+        cname = GRANDQC_CLASSES[cid]
         n_tiles_cls = int(np.sum(np.any(masks_arr == cid, axis=(1, 2))))
         print(f"  Class {cid} ({cname:<18}): {int(cnts[cid]):>10,} px ({100.0*cnts[cid]/tot_valid:5.2f}% of GT) across {n_tiles_cls:>2d} tiles")
-    print("", flush=True)
+    print("  (Note: Classes 4 [Pen] & 7 [Background] have 0 annotated GT pixels across Zenodo MPP15.tar)\n", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -568,39 +658,68 @@ def run_smoke_test(
     tiles_per_organ: int = 24,
     tar_path: Path | None = None,
 ) -> None:
-    print(f"=== [Smoke-Test] GrandQC_MPP15 (strict=True, no JPEG-Q80 bottleneck) on {device} ===", flush=True)
+    print(f"=== [Smoke-Test] GrandQC_MPP15 Full-Subset Evaluation (strict=True, no JPEG-Q80) on {device} ===", flush=True)
     imgs, masks, mf = prepare_or_load_grandqc_subset(data_dir, tiles_per_organ=tiles_per_organ, tar_path=tar_path)
 
-    # Pick 1 tile per stratum (4 tiles total)
-    sample_idxs: list[int] = []
-    for st in ("S1_Clean_Normal", "S2_Out_of_Focus", "S3_Tissue_Fold", "S4_Other_Artifact"):
-        sub = mf[mf["stratum"] == st]
-        if not sub.empty:
-            sample_idxs.append(int(sub.iloc[0]["pack_idx"]))
-    if len(sample_idxs) < 2:
-        sample_idxs = list(range(min(4, len(imgs))))
-
     predictor = GrandQCPredictor(device, checkpoint_path=grandqc_ckpt, cache_dir=data_dir)
-    s_imgs = imgs[sample_idxs]
-    s_gts = masks[sample_idxs]
-    preds, oof_probs = predictor.predict_batch(s_imgs, batch_size=4)
-    assert preds.shape == (len(sample_idxs), TILE_SIZE, TILE_SIZE), f"Unexpected pred shape {preds.shape}"
+    preds, oof_probs = predictor.predict_batch(imgs, batch_size=16)
+    assert preds.shape == (len(imgs), TILE_SIZE, TILE_SIZE), f"Unexpected pred shape {preds.shape}"
 
+    # 1. Full 8x8 (GT 0..7 x Pred 0..7) row-normalized confusion matrix for transparent diagnostics
+    idx_8 = masks.ravel().astype(np.int64) * 8 + preds.ravel().astype(np.int64)
+    cm8 = np.bincount(idx_8, minlength=64).reshape(8, 8)
+    print("=== Full Cohort Confusion Matrix (Rows = GT 0..7, Cols = Pred 0..7, Row-%) ===")
+    hdr = "GT\\PR  " + " ".join(f"{c:>6d}" for c in range(8)) + " |   Total_px"
+    print(hdr)
+    for g_cls in range(8):
+        r_sum = int(cm8[g_cls].sum())
+        if r_sum == 0:
+            cells = " ".join(f"{'-':>6s}" for _ in range(8))
+        else:
+            cells = " ".join(f"{100.0 * cm8[g_cls, p_cls] / r_sum:6.1f}" for p_cls in range(8))
+        print(f"  {g_cls:>2d}   {cells} | {r_sum:>10d}")
+
+    # 2. Per-Organ & Full-Cohort GT Metrics (ignoring GT == 0)
     cm_tot = np.zeros((7, 7), dtype=np.int64)
-    for k, idx in enumerate(sample_idxs):
-        row = mf.iloc[idx]
-        cm = confusion_matrix_7x7(s_gts[k], preds[k])
-        cm_tot += cm
-        acc = float(np.trace(cm) / max(1, cm.sum()))
+    print("\n=== Per-Organ Uncompressed Baseline Metrics (GT > 0) ===")
+    for org in ORGANS:
+        org_rows = mf[mf["organ"] == org]
+        if org_rows.empty:
+            continue
+        idxs = org_rows["pack_idx"].astype(int).to_numpy()
+        cm_org = confusion_matrix_7x7(masks[idxs], preds[idxs])
+        cm_tot += cm_org
+        m_o = metrics_from_cm7(cm_org, min_support_frac=0.0)
+
+        s1_rows = org_rows[org_rows["stratum"] == "S1_Clean_Normal"]
+        s1_idxs = s1_rows["pack_idx"].astype(int).to_numpy()
+        s1_c1 = masks[s1_idxs] == 1 if len(s1_idxs) > 0 else np.zeros((0,), dtype=bool)
+        s1_fp = 100.0 * float(np.logical_and(s1_c1, preds[s1_idxs] == 6).sum()) / max(1, int(s1_c1.sum())) if len(s1_idxs) > 0 else 0.0
+        s1_bg = 100.0 * float(np.logical_and(s1_c1, preds[s1_idxs] == 7).sum()) / max(1, int(s1_c1.sum())) if len(s1_idxs) > 0 else 0.0
         print(
-            f"  [Tile {idx:02d} | {row['organ']:<8} | {row['stratum']:<17}] "
-            f"pixel_acc_GT={acc:.4f} | mean_OOF_prob={float(oof_probs[k].mean()):.4f}"
+            f"  {org:<9}: pixel_acc_GT={m_o['pixel_acc']:.4f} | bin_QC_Dice={m_o['binary_qc_dice']:.4f} | "
+            f"5Cls_mIoU={m_o['miou_all']:.4f} | S1_FP_Blur={s1_fp:.2f}% | S1_WhiteBG={s1_bg:.2f}%"
         )
 
-    tot_acc = float(np.trace(cm_tot) / max(1, cm_tot.sum()))
-    if tot_acc < 0.65:
-        raise RuntimeError(f"Smoke-test failed: GrandQC pixel accuracy too low ({tot_acc:.4f}).")
-    print(f"[SMOKE-TEST OK] 4-stratum pixel_acc_GT={tot_acc:.4f}. Ready for full 7-codec GrandQC run.", flush=True)
+    m_tot = metrics_from_cm7(cm_tot, min_support_frac=0.0)
+    tot_acc = m_tot["pixel_acc"]
+    bin_dice = m_tot["binary_qc_dice"]
+    print(
+        f"\n[Cohort Summary n={len(imgs)}] pixel_acc_GT={tot_acc:.4f} | binary_QC_Dice_GT={bin_dice:.4f} | "
+        f"5-Cls mIoU={m_tot['miou_all']:.4f} | 4-Art mIoU={m_tot['miou_art']:.4f} | "
+        f"Normal Dice={m_tot['dices'][1]:.4f} | Fold IoU={m_tot['ious'][2]:.4f} | OOF IoU={m_tot['ious'][6]:.4f}",
+        flush=True,
+    )
+    if tot_acc < 0.70 or bin_dice < 0.85:
+        raise RuntimeError(
+            f"Smoke-test failed thresholds: pixel_acc_GT={tot_acc:.4f} (min 0.70), "
+            f"binary_QC_Dice_GT={bin_dice:.4f} (min 0.85)."
+        )
+    print(
+        f"[SMOKE-TEST OK] pixel_acc_GT={tot_acc:.4f} (>=0.70) & binary_QC_Dice_GT={bin_dice:.4f} (>=0.85). "
+        "Ready for full 7-codec GrandQC run.",
+        flush=True,
+    )
 
 
 def _load_done_settings(csv_path: Path, expected_n: int, expected_cols: list[str]) -> set[tuple[str, str]]:
@@ -647,8 +766,8 @@ def _aggregate_and_plot(
             cm_gt += unpack_cm49(str(s_gt))
             cm_ref += unpack_cm49(str(s_rf))
 
-        m_gt = metrics_from_cm7(cm_gt)
-        m_rf = metrics_from_cm7(cm_ref)
+        m_gt = metrics_from_cm7(cm_gt, min_support_frac=0.0)
+        m_rf = metrics_from_cm7(cm_ref, min_support_frac=MIN_REF_SUPPORT_FRAC)
 
         # Clean-tissue control stratum (`S1_Clean_Normal`) strictly isolates FP Blur without true-OOF boundary spillover
         s1 = grp[grp["stratum"] == "S1_Clean_Normal"]
@@ -659,6 +778,7 @@ def _aggregate_and_plot(
         all_ref_clean = max(1, int(grp["ref_clean_px"].sum()))
         fp_oof_vs_ref = 100.0 * float(grp["ref_clean_fp_oof_px"].sum()) / all_ref_clean
         fp_any_art_vs_ref = 100.0 * float(grp["ref_clean_fp_any_art_px"].sum()) / all_ref_clean
+        bg_dropout_vs_ref = 100.0 * float(grp["ref_clean_bg_dropout_px"].sum()) / all_ref_clean
 
         mbpp = round(float(grp["bpp"].mean()), 3)
         summary_rows.append(
@@ -669,23 +789,26 @@ def _aggregate_and_plot(
                 "RGB-PSNR [dB]": round(float(grp["psnr_db"].mean()), 2),
                 "YUV-PSNR [dB]": round(float(grp["psnr_yuv_db"].mean()), 2),
                 "MS-SSIM": round(float(grp["ms_ssim"].mean()), 4),
-                "7-Cls mIoU (GT)": round(m_gt["miou_7cls"], 4),
-                "5-Art mIoU (GT)": round(m_gt["miou_5art"], 4),
+                "Binary QC Dice (GT)": round(m_gt["binary_qc_dice"], 4),
+                "5-Cls mIoU (GT)": round(m_gt["miou_all"], 4),
+                "4-Art mIoU (GT)": round(m_gt["miou_art"], 4),
                 "Normal Dice (GT)": round(m_gt["dices"][1], 4),
                 "Fold IoU (GT)": round(m_gt["ious"][2], 4),
                 "OOF IoU (GT)": round(m_gt["ious"][6], 4),
                 "OOF Recall [%]": round(100.0 * m_gt["recalls"][6], 2),
                 "S1 FP-Blur [%] (GT)": round(s1_fp_oof_gt, 3),
                 "S1 Mean OOF Prob": round(s1_mean_oof_prob, 5),
-                "5-Art mIoU (vs Ref)": round(m_rf["miou_5art"], 4),
+                "Art mIoU (vs Ref)": round(m_rf["miou_art"], 4),
                 "Agree [%] (vs Ref)": round(100.0 * m_rf["pixel_acc"], 2),
                 "FP-Blur [%] (vs Ref)": round(fp_oof_vs_ref, 3),
                 "FP-AnyArt [%] (vs Ref)": round(fp_any_art_vs_ref, 3),
+                "BG-Dropout [%] (vs Ref)": round(bg_dropout_vs_ref, 3),
             }
         )
 
         pc_row: dict[str, Any] = {"Codec / Model": str(codec), "Setting": str(sid), "Mean bpp": mbpp}
-        for cid, cname in GRANDQC_CLASSES.items():
+        for cid in PRESENT_GT_CLASSES:
+            cname = GRANDQC_CLASSES[cid]
             pc_row[f"IoU_C{cid}_{cname.split()[0]}_GT"] = round(m_gt["ious"][cid], 4)
             pc_row[f"Dice_C{cid}_{cname.split()[0]}_GT"] = round(m_gt["dices"][cid], 4)
         per_class_rows.append(pc_row)
@@ -698,7 +821,8 @@ def _aggregate_and_plot(
     print(
         f"\n=== GrandQC-under-Compression Summary (MPP=1.5, 512x512, n={int(df['tile_id'].nunique())} across 4 Organs) ===\n"
         f"Uncompressed Reference vs. Expert GT: "
-        f"7-Cls mIoU={ref_metrics['miou_7cls']:.4f} | 5-Art mIoU={ref_metrics['miou_5art']:.4f} | "
+        f"Binary QC Dice={ref_metrics['binary_qc_dice']:.4f} | "
+        f"5-Cls mIoU={ref_metrics['miou_5cls']:.4f} | 4-Art mIoU={ref_metrics['miou_4art']:.4f} | "
         f"Normal Dice={ref_metrics['normal_dice']:.4f} | Fold IoU={ref_metrics['fold_iou']:.4f} | "
         f"OOF IoU={ref_metrics['oof_iou']:.4f} | S1 FP-Blur={ref_metrics['s1_fp_oof_pct']:.3f}% "
         f"(S1 Mean OOF Prob={ref_metrics['s1_mean_oof_prob']:.5f})"
@@ -749,19 +873,19 @@ def _plot_overview(
         g = grp.sort_values("Mean bpp").reset_index(drop=True)
         curves[str(name)] = g
         st = CODEC_STYLES.get(str(name), {"color": "#333333", "marker": ".", "label": str(name), "linestyle": "-"})
-        ax1.plot(g["Mean bpp"], g["7-Cls mIoU (GT)"], **st, linewidth=1.9, markersize=5.5)
+        ax1.plot(g["Mean bpp"], g["5-Cls mIoU (GT)"], **st, linewidth=1.9, markersize=5.5)
         ax2.plot(g["Mean bpp"], g["Fold IoU (GT)"], **st, linewidth=1.9, markersize=5.5)
-        ax3.plot(g["Mean bpp"], g["5-Art mIoU (vs Ref)"], **st, linewidth=1.9, markersize=5.5)
+        ax3.plot(g["Mean bpp"], g["Art mIoU (vs Ref)"], **st, linewidth=1.9, markersize=5.5)
 
-    ax1.axhline(ref_metrics["miou_7cls"], color="#222222", linestyle=":", linewidth=1.3, label=f"Uncompressed ({ref_metrics['miou_7cls']:.3f})")
+    ax1.axhline(ref_metrics["miou_5cls"], color="#222222", linestyle=":", linewidth=1.3, label=f"Uncompressed ({ref_metrics['miou_5cls']:.3f})")
     ax2.axhline(ref_metrics["fold_iou"], color="#222222", linestyle=":", linewidth=1.3, label=f"Uncompressed ({ref_metrics['fold_iou']:.3f})")
 
     x_right = min(float(sum_df["Mean bpp"].max()) * 1.07, max_plot_bpp) if max_plot_bpp > 0 else float(sum_df["Mean bpp"].max()) * 1.07
     ncol = 2 if len(curves) > 6 else 1
 
-    _safe_set_ylim(ax1, curves, "7-Cls mIoU (GT)", x_right, ref_val=ref_metrics["miou_7cls"], clamp_lo=0.0, clamp_hi=1.005)
+    _safe_set_ylim(ax1, curves, "5-Cls mIoU (GT)", x_right, ref_val=ref_metrics["miou_5cls"], clamp_lo=0.0, clamp_hi=1.005)
     _safe_set_ylim(ax2, curves, "Fold IoU (GT)", x_right, ref_val=ref_metrics["fold_iou"], clamp_lo=0.0, clamp_hi=1.005)
-    _safe_set_ylim(ax3, curves, "5-Art mIoU (vs Ref)", x_right, ref_val=None, clamp_lo=0.0, clamp_hi=1.005)
+    _safe_set_ylim(ax3, curves, "Art mIoU (vs Ref)", x_right, ref_val=None, clamp_lo=0.0, clamp_hi=1.005)
 
     for ax in (ax1, ax2, ax3):
         ax.set_xlim(0.0, x_right)
@@ -769,12 +893,12 @@ def _plot_overview(
         ax.set_xlabel("Bitrate [bpp]", fontsize=11)
         ax.legend(loc="lower right", fontsize=8.0, framealpha=0.92, ncol=ncol)
 
-    ax1.set_title("Multi-Class QC Accuracy: 7-Class Macro mIoU", fontsize=12, fontweight="bold")
-    ax1.set_ylabel("Cohort 7-Class mIoU (vs. Expert GT)", fontsize=11)
+    ax1.set_title("Multi-Class QC Accuracy: 5-Class Macro mIoU", fontsize=12, fontweight="bold")
+    ax1.set_ylabel("Cohort 5-Class mIoU (vs. Expert GT)", fontsize=11)
     ax2.set_title("Structural Artifact Fidelity: Tissue Fold IoU", fontsize=12, fontweight="bold")
     ax2.set_ylabel("Tissue Fold IoU (vs. Expert GT)", fontsize=11)
-    ax3.set_title("QC Decision Stability: 5-Artifact mIoU", fontsize=12, fontweight="bold")
-    ax3.set_ylabel("5-Artifact Macro mIoU (vs. Uncompressed)", fontsize=11)
+    ax3.set_title("QC Decision Stability: Artifact Macro mIoU", fontsize=12, fontweight="bold")
+    ax3.set_ylabel("Artifact Macro mIoU (vs. Uncomp., sup >= 0.05%)", fontsize=11)
 
     fig.suptitle(
         f"GrandQC-under-Compression Pilot (MPP=1.5, 512x512, n={n_tiles} Stratified Tiles across 4 Organs)",
@@ -881,11 +1005,12 @@ def run_prototype(
             s1_fp_oof_px_tot += int(np.logical_and(m_c1, ref_preds[i] == 6).sum())
             s1_oof_prob_tot += float(ref_oof_probs[i][m_c1].sum()) if c_px > 0 else 0.0
 
-    m_ref_gt = metrics_from_cm7(cm_ref_vs_gt)
+    m_ref_gt = metrics_from_cm7(cm_ref_vs_gt, min_support_frac=0.0)
     ref_metrics = {
         "pixel_acc": m_ref_gt["pixel_acc"],
-        "miou_7cls": m_ref_gt["miou_7cls"],
-        "miou_5art": m_ref_gt["miou_5art"],
+        "binary_qc_dice": m_ref_gt["binary_qc_dice"],
+        "miou_5cls": m_ref_gt["miou_all"],
+        "miou_4art": m_ref_gt["miou_art"],
         "normal_dice": m_ref_gt["dices"][1],
         "fold_iou": m_ref_gt["ious"][2],
         "oof_iou": m_ref_gt["ious"][6],
@@ -894,14 +1019,15 @@ def run_prototype(
     }
     print(
         f"[GrandQC] Uncompressed Reference vs. GT: "
-        f"7-Cls mIoU={ref_metrics['miou_7cls']:.4f} | 5-Art mIoU={ref_metrics['miou_5art']:.4f} | "
+        f"Binary QC Dice={ref_metrics['binary_qc_dice']:.4f} | "
+        f"5-Cls mIoU={ref_metrics['miou_5cls']:.4f} | 4-Art mIoU={ref_metrics['miou_4art']:.4f} | "
         f"Normal Dice={ref_metrics['normal_dice']:.4f} | Fold IoU={ref_metrics['fold_iou']:.4f} | "
         f"OOF IoU={ref_metrics['oof_iou']:.4f} | S1 FP-Blur={ref_metrics['s1_fp_oof_pct']:.3f}%\n",
         flush=True,
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = out_dir / "results_grandqc_prototype.csv"
+    csv_path = out_dir / "results_grandqc_prototype_v2.csv"
     cols = [fl.name for fl in fields(GrandQCProtoRow)]
     done = _load_done_settings(csv_path, n_tiles, cols) if resume else set()
 
@@ -955,6 +1081,7 @@ def run_prototype(
             rf_c1_px = int(m_rf_c1.sum())
             rf_c1_fp_oof = int(np.logical_and(m_rf_c1, pr_m == 6).sum())
             rf_c1_fp_any = int(np.logical_and(m_rf_c1, (pr_m >= 2) & (pr_m <= 6)).sum())
+            rf_c1_bg_drop = int(np.logical_and(m_rf_c1, pr_m == 7).sum())
             rf_c1_oof_sum = float(oof_p[m_rf_c1].sum()) if rf_c1_px > 0 else 0.0
 
             row_meta = mf_df.iloc[i]
@@ -983,6 +1110,7 @@ def run_prototype(
                         ref_clean_px=rf_c1_px,
                         ref_clean_fp_oof_px=rf_c1_fp_oof,
                         ref_clean_fp_any_art_px=rf_c1_fp_any,
+                        ref_clean_bg_dropout_px=rf_c1_bg_drop,
                         ref_clean_oof_prob_sum=rf_c1_oof_sum,
                         cm_gt_49=pack_cm49(cm_g),
                         cm_ref_49=pack_cm49(cm_r),
@@ -991,14 +1119,14 @@ def run_prototype(
             )
         fh.flush()
 
-        m_g = metrics_from_cm7(cm_gt_acc)
-        m_r = metrics_from_cm7(cm_rf_acc)
+        m_g = metrics_from_cm7(cm_gt_acc, min_support_frac=0.0)
+        m_r = metrics_from_cm7(cm_rf_acc, min_support_frac=MIN_REF_SUPPORT_FRAC)
         mean_bpp = float(np.mean([bits_per_pixel(int(b), TILE_SIZE, TILE_SIZE) for b in byte_list]))
         fp_blur_rf = 100.0 * float(cm_rf_acc[0, 5]) / max(1, int(cm_rf_acc[0, :].sum()))
         print(
             f"  [Done] {codec_name:<18} {setting_id:<12} mean_bpp={mean_bpp:.3f} | "
-            f"7Cls_mIoU_GT={m_g['miou_7cls']:.4f} | OOF_IoU_GT={m_g['ious'][6]:.4f} | "
-            f"5Art_mIoU_Ref={m_r['miou_5art']:.4f} | FP_Blur_Ref={fp_blur_rf:.2f}%",
+            f"BinQC_Dice={m_g['binary_qc_dice']:.4f} | 5Cls_mIoU_GT={m_g['miou_all']:.4f} | "
+            f"OOF_IoU_GT={m_g['ious'][6]:.4f} | Art_mIoU_Ref={m_r['miou_art']:.4f} | FP_Blur_Ref={fp_blur_rf:.2f}%",
             flush=True,
         )
 
