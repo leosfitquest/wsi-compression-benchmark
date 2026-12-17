@@ -35,6 +35,7 @@ CODEC_STYLES: dict[str, dict[str, object]] = {
     "VTM All-Intra":        {"color": "#1b9e77", "marker": "*", "label": "VTM All-Intra (VVC 4:4:4)", "linestyle": "-."},
     "JPEG AI VM (BOP)":     {"color": "#e377c2", "marker": "H", "label": "JPEG AI VM (BOP)", "linestyle": "--"},
     "MLIC++":               {"color": "#000000", "marker": "h", "label": "MLIC++ (Neural)", "linestyle": "--"},
+    "LIC-TCM":              {"color": "#0044cc", "marker": ">", "label": "LIC-TCM (Neural)", "linestyle": "--"},
     "bmshj2018-hyperprior": {"color": "#ff7f0e", "marker": "o", "label": "Hyperprior (Ball\u00e9 2018)", "linestyle": "--"},
     "cheng2020-attn":       {"color": "#d62728", "marker": "v", "label": "Cheng2020-Attention", "linestyle": "--"},
 }

@@ -52,6 +52,7 @@ from benchmark_video_intra import encode_decode_tile_video_intra
 from hovernet_pannuke import HoVerNetPanNukePredictor
 from metrics import bits_per_pixel, ms_ssim_rgb, psnr_rgb, psnr_yuv_channels
 from plot_rd_curves_curated import CODEC_STYLES, compute_visible_ylim
+from run_lictcm_batch import DEFAULT_LICTCM_QS, encode_lictcm_batch
 from run_mlicpp_batch import (
     _ensure_compressai_compat,
     _ensure_timm_shim,
@@ -405,17 +406,36 @@ def run_smoke_test(data_dir: Path, device: torch.device) -> None:
 
 
 def _load_done_settings(csv_path: Path, expected_n: int, expected_cols: list[str]) -> set[tuple[str, str]]:
+    """Loads completed `(codec_or_model, setting_id)` pairs and strips any partial/duplicate crash remnants."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return set()
     with csv_path.open("r", newline="", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != expected_cols:
             raise ValueError(f"Schema mismatch in {csv_path}: {reader.fieldnames} != {expected_cols}")
-        counts: dict[tuple[str, str], int] = {}
-        for r in reader:
-            key = (str(r["codec_or_model"]), str(r["setting_id"]))
-            counts[key] = counts.get(key, 0) + 1
-    return {k for k, v in counts.items() if v >= expected_n}
+        all_rows = list(reader)
+
+    grouped: dict[tuple[str, str], dict[str, dict[str, str]]] = {}
+    has_dup = False
+    for r in all_rows:
+        key = (str(r["codec_or_model"]), str(r["setting_id"]))
+        tid = str(r["tile_id"])
+        bucket = grouped.setdefault(key, {})
+        if tid in bucket:
+            has_dup = True
+        bucket[tid] = r
+
+    complete = {k for k, b in grouped.items() if len(b) == expected_n}
+    has_partial = any(len(b) != expected_n for b in grouped.values())
+    if has_dup or has_partial:
+        clean_rows = [r for k, b in grouped.items() if k in complete for r in b.values()]
+        tmp_p = csv_path.with_suffix(".csv.tmp")
+        with tmp_p.open("w", newline="", encoding="utf-8") as f_out:
+            w = csv.DictWriter(f_out, fieldnames=expected_cols)
+            w.writeheader()
+            w.writerows(clean_rows)
+        tmp_p.replace(csv_path)
+    return complete
 
 
 def _aggregate_and_plot(
@@ -647,6 +667,8 @@ def run_prototype(
     workers: int = 4,
     resume: bool = True,
     max_plot_bpp: float = 1.35,
+    tcm_root: Path | None = None,
+    tcm_ckpt_dir: Path | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
@@ -805,6 +827,7 @@ def run_prototype(
                     )
                 )
             f1.flush()
+            done_b1.add((codec_name, setting_id))
 
         if (codec_name, setting_id) not in done_b2:
             b2_dec_preds = hover.predict_batch_256(rec_all[n_b1:])
@@ -860,6 +883,9 @@ def run_prototype(
                     )
                 )
             f2.flush()
+            done_b2.add((codec_name, setting_id))
+        if (codec_name, setting_id) in done_b1 and (codec_name, setting_id) in done_b2:
+            done_both.add((codec_name, setting_id))
 
         mean_bpp = float(np.mean([bits_per_pixel(int(b), 256, 256) for b in byte_list]))
         print(f"  [Done] {codec_name:<18} {setting_id:<12} mean_bpp={mean_bpp:.3f} | cos_B1={float(np.mean(cos_b1)):.4f} | cos_B2={float(np.mean(cos_b2)):.4f}", flush=True)
@@ -868,7 +894,7 @@ def run_prototype(
         # Step A: 5 Conventional Codecs (CPU parallel)
         avail_conv = {c.name for c in build_codecs(jxl_effort=7, verbose=False)}
         active_conv = [c for c in CONV_PROTO_CODECS if c in avail_conv]
-        print(f"=== [1/4] Conventional Codecs ({active_conv}, {workers} CPU workers) ===", flush=True)
+        print(f"=== [1/5] Conventional Codecs ({active_conv}, {workers} CPU workers) ===", flush=True)
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
             for cname in active_conv:
                 for tbpp in DEFAULT_PROTO_TARGETS:
@@ -886,7 +912,7 @@ def run_prototype(
 
         # Step B: VTM All-Intra (cached binary, CPU parallel)
         if vtm_enc and vtm_dec and vtm_cfg and vtm_enc.exists() and vtm_dec.exists():
-            print(f"\n=== [2/4] VTM All-Intra (QPs {DEFAULT_PROTO_VTM_QPS}, {workers} CPU workers) ===", flush=True)
+            print(f"\n=== [2/5] VTM All-Intra (QPs {DEFAULT_PROTO_VTM_QPS}, {workers} CPU workers) ===", flush=True)
             with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
                 for qp in DEFAULT_PROTO_VTM_QPS:
                     sid = f"qp_{qp}"
@@ -905,7 +931,7 @@ def run_prototype(
                     _score_and_flush_batch("VTM All-Intra", "fixed_qp", sid, float(qp), byte_list, rec_all)
 
         # Step C: CompressAI cheng2020-attn (GPU)
-        print(f"\n=== [3/4] CompressAI cheng2020-attn (q in {DEFAULT_PROTO_NEURAL_QS}) ===", flush=True)
+        print(f"\n=== [3/5] CompressAI cheng2020-attn (q in {DEFAULT_PROTO_NEURAL_QS}) ===", flush=True)
         for q in DEFAULT_PROTO_NEURAL_QS:
             sid = f"q_{q}"
             if ("cheng2020-attn", sid) in done_both:
@@ -925,7 +951,7 @@ def run_prototype(
 
         # Step D: MLIC++ (GPU)
         if mlic_root and mlic_ckpt_dir and mlic_root.exists() and mlic_ckpt_dir.exists():
-            print(f"\n=== [4/4] MLIC++ (q in {DEFAULT_PROTO_NEURAL_QS}) ===", flush=True)
+            print(f"\n=== [4/5] MLIC++ (q in {DEFAULT_PROTO_NEURAL_QS}) ===", flush=True)
             for q in DEFAULT_PROTO_NEURAL_QS:
                 sid = f"mlicpp_q{q}"
                 ckpt_p = mlic_ckpt_dir / f"mlicpp_mse_q{q}.pth.tar"
@@ -937,6 +963,21 @@ def run_prototype(
                     continue
                 byte_list, rec_all = _encode_mlicpp_batch(combined_eval_imgs, mlic_root, ckpt_p, device)
                 _score_and_flush_batch("MLIC++", "neural_q", sid, float(q), byte_list, rec_all)
+
+        # Step E: LIC-TCM (GPU, all 6 MSE quality levels q1..q6)
+        if tcm_root and tcm_ckpt_dir and tcm_root.exists() and tcm_ckpt_dir.exists():
+            print(f"\n=== [5/5] LIC-TCM (q in {DEFAULT_LICTCM_QS}) ===", flush=True)
+            for q in DEFAULT_LICTCM_QS:
+                sid = f"lictcm_q{q}"
+                ckpt_p = tcm_ckpt_dir / f"lictcm_mse_q{q}.pth.tar"
+                if ("LIC-TCM", sid) in done_both:
+                    print(f"  [Skip] LIC-TCM {sid} already complete.")
+                    continue
+                if not ckpt_p.exists():
+                    print(f"  [Warn] Missing LIC-TCM checkpoint {ckpt_p} -> skipping {sid}.")
+                    continue
+                byte_list, rec_all = encode_lictcm_batch(combined_eval_imgs, tcm_root, ckpt_p, device)
+                _score_and_flush_batch("LIC-TCM", "neural_q", sid, float(q), byte_list, rec_all)
 
     finally:
         f1.close()
@@ -955,6 +996,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vtm-cfg", type=Path, default=None)
     p.add_argument("--mlic-root", type=Path, default=None)
     p.add_argument("--mlic-ckpt-dir", type=Path, default=None)
+    p.add_argument("--tcm-root", type=Path, default=None)
+    p.add_argument("--tcm-ckpt-dir", type=Path, default=None)
     p.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 2))
     p.add_argument("--max-plot-bpp", type=float, default=1.35)
     p.add_argument("--no-resume", action="store_true")
@@ -978,4 +1021,6 @@ if __name__ == "__main__":
             workers=args.workers,
             resume=not args.no_resume,
             max_plot_bpp=args.max_plot_bpp,
+            tcm_root=args.tcm_root,
+            tcm_ckpt_dir=args.tcm_ckpt_dir,
         )
