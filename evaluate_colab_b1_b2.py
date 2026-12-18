@@ -47,7 +47,7 @@ from scipy.special import expit
 from scipy.stats import pearsonr, spearmanr
 
 from benchmark_compressai import load_model, pad_to_multiple, real_coding, tensor_to_tile, tile_to_tensor
-from benchmark_conventional import RATE_TOLERANCE, build_codecs, match_target_bpp
+from benchmark_conventional import RATE_TOLERANCE, build_codecs, log_backend_versions, match_target_bpp
 from benchmark_video_intra import encode_decode_tile_video_intra
 from hovernet_pannuke import HoVerNetPanNukePredictor
 from metrics import bits_per_pixel, ms_ssim_rgb, psnr_rgb, psnr_yuv_channels
@@ -63,7 +63,7 @@ from run_mlicpp_batch import (
 
 DEFAULT_PROTO_TARGETS = (0.12, 0.25, 0.35, 0.50, 1.00)
 DEFAULT_PROTO_VTM_QPS = (42, 37, 32, 27, 22)
-DEFAULT_PROTO_NEURAL_QS = (1, 2, 3, 4, 6)
+DEFAULT_PROTO_NEURAL_QS = (1, 2, 3, 4, 5, 6)
 CONV_PROTO_CODECS = ("JPEG 4:4:4", "JPEG 4:2:0", "JPEG 2000", "JPEG XL", "AVIF")
 
 
@@ -671,6 +671,8 @@ def run_prototype(
     tcm_ckpt_dir: Path | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[B1/B2 Prototype] Device={device} | CPU workers={workers}", flush=True)
+    log_backend_versions()
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False

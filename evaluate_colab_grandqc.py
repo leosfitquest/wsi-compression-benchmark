@@ -53,7 +53,7 @@ import torch
 from PIL import Image
 
 from benchmark_compressai import load_model, pad_to_multiple, real_coding, tensor_to_tile, tile_to_tensor
-from benchmark_conventional import RATE_TOLERANCE, build_codecs, match_target_bpp
+from benchmark_conventional import RATE_TOLERANCE, build_codecs, log_backend_versions, match_target_bpp
 from benchmark_video_intra import encode_decode_tile_video_intra
 from grandqc_unet import (
     GRANDQC_CLASSES,
@@ -79,7 +79,7 @@ PRESENT_GT_ARTIFACTS = (2, 3, 5, 6)
 MIN_REF_SUPPORT_FRAC = 0.0005  # >= 0.05% pixel support required for vs-Ref macro-mIoU inclusion
 DEFAULT_PROTO_TARGETS = (0.12, 0.25, 0.35, 0.50, 1.00)
 DEFAULT_PROTO_VTM_QPS = (42, 37, 32, 27, 22)
-DEFAULT_PROTO_NEURAL_QS = (1, 2, 3, 4, 6)
+DEFAULT_PROTO_NEURAL_QS = (1, 2, 3, 4, 5, 6)
 CONV_PROTO_CODECS = ("JPEG 4:4:4", "JPEG 4:2:0", "JPEG 2000", "JPEG XL", "AVIF")
 
 
@@ -1004,6 +1004,7 @@ def run_prototype(
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[GrandQC Pilot] Device={device} | CPU workers={workers}", flush=True)
+    log_backend_versions()
 
     eval_imgs, gt_masks, mf_df = prepare_or_load_grandqc_subset(
         data_dir=data_dir, tiles_per_organ=tiles_per_organ, tar_path=tar_path

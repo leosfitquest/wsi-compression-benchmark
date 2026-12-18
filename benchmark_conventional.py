@@ -41,6 +41,43 @@ from tiles import Tile, synthetic_tiles, tiles_from_dir
 
 DEFAULT_TARGETS_BPP: tuple[float, ...] = (0.12, 0.25, 0.35, 0.50, 0.75, 1.00, 1.50)
 RATE_TOLERANCE = 0.15  # accepted relative deviation of achieved vs. target bpp
+_LOGGED_BACKENDS = False
+
+
+def format_backend_versions() -> str:
+    """Formats a concise one-line summary of active native codec library versions."""
+    parts = [f"Pillow-{PIL.__version__}"]
+    try:
+        import imagecodecs
+
+        keep_prefixes = (
+            "imagecodecs-",
+            "libjxl-",
+            "libavif-",
+            "libwebp-",
+            "libjpeg_turbo-",
+            "mozjpeg-",
+            "openjpeg-",
+            "libpng-",
+        )
+        for tok in imagecodecs.version().split(";"):
+            for item in tok.split(","):
+                s = item.strip()
+                if s.startswith(keep_prefixes):
+                    parts.append(s)
+    except ImportError:
+        parts.append("imagecodecs-unavailable")
+    if shutil.which("opj_compress"):
+        parts.append("opj_compress-CLI")
+    return ", ".join(parts)
+
+
+def log_backend_versions() -> None:
+    """Logs native codec backend versions at most once per process."""
+    global _LOGGED_BACKENDS
+    if not _LOGGED_BACKENDS:
+        print(f"[Codec Backends] {format_backend_versions()}", flush=True)
+        _LOGGED_BACKENDS = True
 
 
 class CodecUnavailableError(RuntimeError):
@@ -548,6 +585,8 @@ def run_benchmark(
 
 
 def build_codecs(jxl_effort: int, verbose: bool = True) -> list[Codec]:
+    if verbose:
+        log_backend_versions()
     active: list[Codec] = []
     candidates = [
         JpegPillow("4:4:4"),

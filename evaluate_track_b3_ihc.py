@@ -41,6 +41,7 @@ from benchmark_conventional import (
     DEFAULT_TARGETS_BPP,
     RATE_TOLERANCE,
     build_codecs,
+    log_backend_versions,
     match_target_bpp,
 )
 from metrics import bits_per_pixel, ms_ssim_rgb, psnr_chroma_bt709, psnr_rgb, psnr_yuv_channels
@@ -85,6 +86,7 @@ CHROMA_MODES = {
     "VTM All-Intra": "4:4:4 (VVC Intra)",
     "JPEG AI VM (BOP)": "Neural YUV 4:2:0 + eICCI (BOP)",
     "MLIC++": "Neural RGB Latent",
+    "LIC-TCM": "Neural RGB (Transformer-CNN)",
     "bmshj2018-hyperprior": "Neural RGB Latent",
     "cheng2020-attn": "Neural RGB Attention",
 }
@@ -310,6 +312,7 @@ def run_track_b3(
         mf = mf.head(limit).copy()
 
     print(f"[Track B3] Starte IHC / DAB Chroma-Stress-Test auf {len(mf)} Kacheln ({mf['subset_or_profile'].nunique()} IHC-Profile, device={device})...")
+    log_backend_versions()
     codecs = build_codecs(jxl_effort=7, verbose=False)
 
     ref_cache: dict[str, tuple[str, np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -429,6 +432,7 @@ def _plot_track_b3(sum_df: pd.DataFrame, n_tiles: int, plot_path: Path, max_plot
         "VTM All-Intra":        {"color": "#1b9e77", "marker": "*", "label": "VTM All-Intra (VVC 4:4:4)", "linestyle": "-."},
         "JPEG AI VM (BOP)":     {"color": "#e377c2", "marker": "H", "label": "JPEG AI VM (BOP)", "linestyle": "--"},
         "MLIC++":               {"color": "#000000", "marker": "h", "label": "MLIC++", "linestyle": "--"},
+        "LIC-TCM":              {"color": "#0044cc", "marker": ">", "label": "LIC-TCM (Neural)", "linestyle": "--"},
         "bmshj2018-hyperprior": {"color": "#ff7f0e", "marker": "o", "label": "Hyperprior (Ball\u00e9 2018)", "linestyle": "--"},
         "cheng2020-attn":       {"color": "#d62728", "marker": "v", "label": "Cheng2020-Attention", "linestyle": "--"},
     }

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import json
+import re
 import sys
 import time
 import types
@@ -31,6 +32,27 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+
+# Official `JiangWeibeta/MLIC` (MLIC++) 6-point MSE checkpoints (Google Drive IDs; q5 has 2023-09 + 2024-04 mirror)
+DEFAULT_MLICPP_QS: tuple[int, ...] = (1, 2, 3, 4, 5, 6)
+MLIC_MSE_LAMBDAS: dict[int, float] = {
+    1: 0.0018,
+    2: 0.0035,
+    3: 0.0067,
+    4: 0.0130,
+    5: 0.0250,
+    6: 0.0483,
+}
+MLIC_MSE_GDRIVE_IDS: dict[int, tuple[str, ...]] = {
+    1: ("1rRdM5X5ueWvW5-ZN3gwPoXGECvgIcz-2",),
+    2: ("1SlIsurg4JocEBAWrnp1jiEe1EnFgw5AP",),
+    3: ("1CKpyUXwifJZ9gb0l_Di6R-TMH9f4UmAU",),
+    4: ("1Qp4YBea3GkLSGDyYgo7OeaWZa5_rX8kJ",),
+    5: ("1krGCTYat0Qkcp0QPaNC5sP3ofrq-eQsv", "1FWPezuHLTQhDmEhShViI3XOSXA5u_Bya"),
+    6: ("1mIDwO_2Q1sNVriCFiLS1oxgfbVUaHihl",),
+}
+
+_EB_PARAM_RE = re.compile(r"^entropy_bottleneck\._?(matrix|matrices\.|bias|biases\.|factor|factors\.)(\d+)$")
 
 
 def _ensure_timm_shim() -> None:
@@ -66,24 +88,21 @@ def _ensure_compressai_compat() -> None:
 
 
 def _remap_eb_keys(state_dict: dict[str, torch.Tensor], net: torch.nn.Module) -> dict[str, torch.Tensor]:
-    """Bridges CompressAI 1.2.0 (`_matrix0`) vs >=1.2.4 (`_matrices.0`) EntropyBottleneck keys."""
-    eb_keys = set(net.entropy_bottleneck.state_dict().keys())
-    wants_plural = any(k.startswith("_matrices.") for k in eb_keys)
-    wants_singular = any(k.startswith("_matrix") and not k.startswith("_matrices") for k in eb_keys)
+    """Bridges all 3 CompressAI EntropyBottleneck parameter naming generations (`_matrix0`, `_matrices.0`, `matrices.0`)."""
+    eb_keys = set(net.entropy_bottleneck.state_dict().keys())  # type: ignore[attr-defined]
+    if "matrices.0" in eb_keys:
+        tgt = {"m": "matrices.", "b": "biases.", "f": "factors."}
+    elif "_matrices.0" in eb_keys:
+        tgt = {"m": "_matrices.", "b": "_biases.", "f": "_factors."}
+    else:
+        tgt = {"m": "_matrix", "b": "_bias", "f": "_factor"}
+
     out: dict[str, torch.Tensor] = {}
     for k, v in state_dict.items():
-        if wants_plural and k.startswith("entropy_bottleneck._"):
-            for old_p, new_p in (("_matrix", "_matrices."), ("_bias", "_biases."), ("_factor", "_factors.")):
-                pref = f"entropy_bottleneck.{old_p}"
-                if k.startswith(pref) and k[len(pref):].isdigit():
-                    k = f"entropy_bottleneck.{new_p}{k[len(pref):]}"
-                    break
-        elif wants_singular and k.startswith("entropy_bottleneck._"):
-            for old_p, new_p in (("_matrices.", "_matrix"), ("_biases.", "_bias"), ("_factors.", "_factor")):
-                pref = f"entropy_bottleneck.{old_p}"
-                if k.startswith(pref) and k[len(pref):].isdigit():
-                    k = f"entropy_bottleneck.{new_p}{k[len(pref):]}"
-                    break
+        m = _EB_PARAM_RE.match(k)
+        if m:
+            kind_raw, idx = m.group(1), m.group(2)
+            k = f"entropy_bottleneck.{tgt[kind_raw[0]]}{idx}"
         out[k] = v
     return out
 

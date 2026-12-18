@@ -21,15 +21,17 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import io
 import os
 import platform
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Sequence
 
 import numpy as np
@@ -37,7 +39,7 @@ import pandas as pd
 import torch
 from PIL import Image
 
-from benchmark_conventional import Codec, CodecUnavailableError, Encoded, JpegXL, match_target_bpp
+from benchmark_conventional import Codec, CodecUnavailableError, Encoded, JpegXL, log_backend_versions, match_target_bpp
 from grandqc_unet import GrandQCPredictor
 from metrics import bits_per_pixel, ms_ssim_rgb, psnr_rgb
 
@@ -52,37 +54,52 @@ ABLATION_MODES: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
-def ensure_jxl_cli_binaries(bin_dir: Path) -> tuple[Path, Path]:
+def ensure_jxl_cli_binaries(bin_dir: Path, is_windows: bool = (os.name == "nt")) -> tuple[Path, Path]:
     """Finds or downloads official static `cjxl` & `djxl` (`libjxl v0.11.2`)."""
-    exe_ext = ".exe" if os.name == "nt" else ""
+    exe_ext = ".exe" if is_windows else ""
     cjxl_local = bin_dir / f"cjxl{exe_ext}"
     djxl_local = bin_dir / f"djxl{exe_ext}"
     if cjxl_local.exists() and djxl_local.exists():
         return cjxl_local, djxl_local
 
-    sys_c = shutil.which("cjxl")
-    sys_d = shutil.which("djxl")
-    if sys_c and sys_d:
-        return Path(sys_c), Path(sys_d)
+    if is_windows == (os.name == "nt"):
+        sys_c = shutil.which("cjxl")
+        sys_d = shutil.which("djxl")
+        if sys_c and sys_d:
+            return Path(sys_c), Path(sys_d)
 
     bin_dir.mkdir(parents=True, exist_ok=True)
-    url = LIBJXL_V0112_WIN64_URL if os.name == "nt" else LIBJXL_V0112_LINUX_URL
+    url = LIBJXL_V0112_WIN64_URL if is_windows else LIBJXL_V0112_LINUX_URL
     zip_dst = bin_dir / "jxl_static.zip"
     print(f"[JXL Ablation] Downloading official static libjxl v0.11.2 binaries -> {bin_dir} ...", flush=True)
     urllib.request.urlretrieve(url, zip_dst)
 
     with zipfile.ZipFile(zip_dst, "r") as zf:
         for member in zf.namelist():
-            base = Path(member).name
+            base = PurePosixPath(member).name
             if base == f"cjxl{exe_ext}":
                 cjxl_local.write_bytes(zf.read(member))
             elif base == f"djxl{exe_ext}":
                 djxl_local.write_bytes(zf.read(member))
+            elif member.endswith((".tar.gz", ".tgz", ".tar")):
+                with tarfile.open(fileobj=io.BytesIO(zf.read(member)), mode="r:*") as tf:
+                    for ti in tf.getmembers():
+                        if not ti.isfile():
+                            continue
+                        tbase = PurePosixPath(ti.name).name
+                        if tbase == f"cjxl{exe_ext}":
+                            f_obj = tf.extractfile(ti)
+                            if f_obj is not None:
+                                cjxl_local.write_bytes(f_obj.read())
+                        elif tbase == f"djxl{exe_ext}":
+                            f_obj = tf.extractfile(ti)
+                            if f_obj is not None:
+                                djxl_local.write_bytes(f_obj.read())
     zip_dst.unlink(missing_ok=True)
 
     if not (cjxl_local.exists() and djxl_local.exists()):
         raise FileNotFoundError(f"Failed to extract cjxl/djxl from {url}")
-    if os.name != "nt":
+    if not is_windows:
         os.chmod(cjxl_local, 0o755)
         os.chmod(djxl_local, 0o755)
     return cjxl_local, djxl_local
@@ -189,6 +206,7 @@ def run_ablation(
     n_s1 = len(s1_imgs)
 
     cjxl_bin, djxl_bin = ensure_jxl_cli_binaries(bin_dir)
+    log_backend_versions()
     ver_out = subprocess.run([str(cjxl_bin), "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     print(f"[JXL Ablation] Using {ver_out.stdout.decode(errors='replace').splitlines()[0]} | Device={device} | S1 tiles={n_s1}", flush=True)
 
